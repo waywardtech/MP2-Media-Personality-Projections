@@ -228,6 +228,43 @@ An ambient `*:80` listener may appear in WSL's host listener inventory. It is no
 published by any MP2 container; if it appears, treat it as a host-level finding and
 attribute it separately before declaring the host listener inventory clean.
 
+## Raspberry Pi reverse proxy coexistence
+
+When a Raspberry Pi already serves web clients on port 80, MP2 must not bind that port or
+become the default site. Use the dedicated virtual host at
+`infra/proxy/nginx/mp2.raspberypi.local.conf`. It forwards only the exact Host header
+`mp2.raspberypi.local` to MP2's loopback-only web container (`127.0.0.1:5173`); existing
+sites and unmatched hosts stay with the Pi's current proxy configuration.
+
+On the Pi, first create a local DNS record mapping `mp2.raspberypi.local` to the Pi's LAN
+address. Then copy the site file into the existing Nginx site's include directory, verify
+the combined configuration, and reload only if verification succeeds:
+
+```bash
+sudo install -m 0644 infra/proxy/nginx/mp2.raspberypi.local.conf \
+  /etc/nginx/sites-available/mp2.raspberypi.local.conf
+sudo ln -s ../sites-available/mp2.raspberypi.local.conf \
+  /etc/nginx/sites-enabled/mp2.raspberypi.local.conf
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+Before enabling the virtual host, start MP2's `ui` profile on the Pi. Its Compose mapping
+is intentionally loopback-only (`127.0.0.1:5173:80`), so it cannot replace another port-80
+client. Test the site with a Host header from the Pi, then from a LAN client:
+
+```bash
+curl -I -H 'Host: mp2.raspberypi.local' http://127.0.0.1/
+curl -fsS -H 'Host: mp2.raspberypi.local' http://127.0.0.1/api/health
+```
+
+Rollback removes only this enabled-site symlink and reloads Nginx; do not edit or restart
+the other virtual hosts:
+
+```bash
+sudo rm /etc/nginx/sites-enabled/mp2.raspberypi.local.conf
+sudo nginx -t && sudo systemctl reload nginx
+```
+
 ## Housekeeping
 
 ```bash
