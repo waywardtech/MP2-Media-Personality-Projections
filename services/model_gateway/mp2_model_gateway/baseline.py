@@ -28,7 +28,7 @@ from typing import Any
 from mp2_schemas.gateway import ModelGatewayRequest, ModelGatewayResponse
 
 ADAPTER_ID = "mp2-deterministic-baseline"
-ADAPTER_VERSION = "1"
+ADAPTER_VERSION = "2"
 
 
 def _band(value: float, low: float, high: float) -> str:
@@ -94,21 +94,24 @@ def _claims(packet: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
     else:
         warnings.append("no audio measurements in packet")
 
-    density = dialogue.get("dialogue_density")
-    claims.append({
-        "claim_type": "scene.dialogue_character",
-        "structured_value": {
-            "utterance_count": int(dialogue.get("utterance_count") or 0),
-            "word_count": int(dialogue.get("word_count") or 0),
-            "dialogue_density": density,
-            "words_per_minute": dialogue.get("words_per_minute"),
-            "speech_presence": bool(dialogue.get("utterance_count")),
-            "transcript_present": bool(packet.get("transcript_text")),
-            "basis": "ASR-derived utterance statistics; no speaker identity derived",
-        },
-        "confidence": 0.5 if dialogue else 0.25,
-        "evidence_refs": [ref, "mp2:measurement/dialogue.segment_measures"],
-    })
+    if dialogue:
+        density = dialogue.get("dialogue_density")
+        claims.append({
+            "claim_type": "scene.dialogue_character",
+            "structured_value": {
+                "utterance_count": int(dialogue.get("utterance_count") or 0),
+                "word_count": int(dialogue.get("word_count") or 0),
+                "dialogue_density": density,
+                "words_per_minute": dialogue.get("words_per_minute"),
+                "speech_presence": bool(dialogue.get("utterance_count")),
+                "transcript_present": bool(packet.get("transcript_text")),
+                "basis": "ASR-derived utterance statistics; no speaker identity derived",
+            },
+            "confidence": 0.5,
+            "evidence_refs": [ref, "mp2:measurement/dialogue.segment_measures"],
+        })
+    else:
+        warnings.append("no dialogue measurements in packet")
 
     claims.append({
         "claim_type": "scene.descriptor",

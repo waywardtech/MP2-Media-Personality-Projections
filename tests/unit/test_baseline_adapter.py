@@ -68,6 +68,7 @@ async def test_returns_schema_valid_evidence() -> None:
 
     assert response.execution_location == "local"
     assert response.estimated_cost == 0
+    assert response.model_tool_version == "2"
     assert len(response.content_hash) == 64
 
 
@@ -91,9 +92,29 @@ async def test_missing_measurements_are_reported_not_invented() -> None:
     packet = _packet()
     packet.visual_measurements = {}
     packet.audio_measurements = {}
+    packet.dialogue_measurements = {}
     response = await DeterministicBaselineAdapter().execute(_request(packet))
 
     claim_types = {c["claim_type"] for c in response.structured_output["claims"]}
     assert "scene.visual_character" not in claim_types
     assert "scene.audio_character" not in claim_types
+    assert "scene.dialogue_character" not in claim_types
     assert response.warnings, "absent measurements must surface as warnings"
+
+
+async def test_silent_scene_has_no_unbacked_dialogue_claim() -> None:
+    packet = _packet()
+    packet.audio_measurements = {}
+    packet.dialogue_measurements = {}
+    packet.transcript_text = ""
+    packet.utterances = []
+
+    response = await DeterministicBaselineAdapter().execute(_request(packet))
+    claim_types = {c["claim_type"] for c in response.structured_output["claims"]}
+
+    assert claim_types == {"scene.visual_character", "scene.descriptor"}
+    assert "no dialogue measurements in packet" in response.warnings
+    assert all(
+        "mp2:measurement/dialogue.segment_measures" not in claim["evidence_refs"]
+        for claim in response.structured_output["claims"]
+    )

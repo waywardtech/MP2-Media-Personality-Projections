@@ -25,9 +25,16 @@ class AnalyzeMediaInput:
 # (activity name, task queue, start-to-close timeout minutes)
 ACTIVITIES: tuple[tuple[str, str, int], ...] = (
     ("ValidateSource", "mp2-io", 5),
-    ("ProbeAndHash", "mp2-io", 15),
-    ("NormalizeAsset", "mp2-cpu", 30),
-    ("SegmentShots", "mp2-cpu", 60),
+    # These three each materialize the source from object storage before doing their own
+    # work. For a feature-length master that download alone runs to tens of minutes, and a
+    # timeout mid-download is not recoverable by retrying: the retry starts the transfer
+    # again from zero and hits the same wall. Budget for the transfer, not just the work.
+    ("ProbeAndHash", "mp2-io", 120),
+    ("NormalizeAsset", "mp2-cpu", 120),
+    # Visual analysis reads a mezzanine, never the master: OpenCV cannot decode every
+    # format MP2 is handed, and it fails silently rather than raising.
+    ("BuildAnalysisMezzanine", "mp2-cpu", 120),
+    ("SegmentShots", "mp2-cpu", 90),
     ("ExtractVisual", "mp2-cpu", 120),
     ("ExtractAudio", "mp2-cpu", 60),
     ("Transcribe", "mp2-cpu", 120),
@@ -41,7 +48,7 @@ ACTIVITIES: tuple[tuple[str, str, int], ...] = (
     ("PublishVersion", "mp2-review", 15),
 )
 
-EVIDENCE_READY_BOUNDARY = 10
+EVIDENCE_READY_BOUNDARY = 11
 
 RETRY = RetryPolicy(
     initial_interval=timedelta(seconds=2),
@@ -75,9 +82,14 @@ class AnalyzeMediaWorkflow:
 
         try:
             for name, queue, timeout_minutes in ACTIVITIES[:EVIDENCE_READY_BOUNDARY]:
+                # This sequence (including the mezzanine) was already deployed without a
+                # patch marker. Preserve it for existing runs; introducing a marker now
+                # would skip the step when replaying those histories. Future sequence
+                # changes need patching BEFORE deployment or a new Workflow type.
                 self._state = await workflow.execute_activity(
                     name, self._state, task_queue=queue,
                     start_to_close_timeout=timedelta(minutes=timeout_minutes),
+                    heartbeat_timeout=timedelta(seconds=60),
                     retry_policy=RETRY,
                 )
         except Exception as exc:
@@ -93,6 +105,6 @@ class AnalyzeMediaWorkflow:
 
         return {
             **self._state,
-            "status": "evidence_ready",
+            "status": self._state.get("publication_status", "evidence_ready"),
             "deferred_activities": [a[0] for a in ACTIVITIES[EVIDENCE_READY_BOUNDARY:]],
         }

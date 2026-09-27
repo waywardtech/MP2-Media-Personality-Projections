@@ -22,6 +22,8 @@ export type AnalysisRun = {
   workflow_id: string | null;
   parameters: Record<string, unknown>;
   error: string | null;
+  superseded_by_id: string | null;
+  superseded_at: string | null;
 };
 
 export type Segment = {

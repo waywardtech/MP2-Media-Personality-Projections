@@ -16,7 +16,9 @@ sets an idle timeout, WSL shuts the VM down, which stops the Docker daemon, whic
 every container. Exit status 0 everywhere is the signature: this is a clean shutdown, not
 a crash.
 
-**Fix.** `C:\Users\DTeix\.wslconfig` sets `vmIdleTimeout=-1`. Confirm it is in effect:
+**Check.** `C:\Users\DTeix\.wslconfig` sets `vmIdleTimeout=-1`, but later observations
+showed that this alone did not prevent distro teardown. See the long-job diagnosis and
+keep-alive mitigation below. Inspect the current configuration and running distros:
 
 ```powershell
 Get-Content "$env:USERPROFILE\.wslconfig"
@@ -25,6 +27,10 @@ wsl --list --running
 
 `.wslconfig` changes require `wsl --shutdown` before they apply. If you must keep the distro
 alive before that, hold a session open, or run the stack from a terminal you leave open.
+
+September 25 verification: a hidden WSL client plus starting the already-enabled Docker
+service restored core and llama-server health without a WSL shutdown. This mitigates
+the observed teardown; it is not proof that the underlying WSL lifecycle issue is fixed.
 
 ---
 
@@ -123,21 +129,58 @@ with it. `uptime` is misleading here: WSL2 runs all distros in **one VM with one
 so `/proc/uptime` reflects the VM — which another distro (`docker-desktop`) was keeping
 alive — not this distro.
 
-**Fix.** `%USERPROFILE%\.wslconfig` sets `vmIdleTimeout=-1`, but it only applies after:
+**Confirming it directly.** WSL logs the teardown to the journal:
 
-```powershell
-wsl --shutdown
+```bash
+journalctl | grep InitTerminateInstanceInternal
 ```
 
-Confirm it took effect by checking that the configured limits are in force —
-`nproc` should report the configured `processors`, not the host's thread count:
+```
+WSL (2 - init-systemd(Ubuntu-24.04)) ERROR: InitTerminateInstanceInternal:2763:
+systemctl poweroff did not terminate the instance in 10000 ms, calling reboot(RB_POWER_OFF)
+```
+
+This is the distinguishing evidence. Docker is *asked* to stop, cleanly, so the journal
+shows an orderly `Stopping docker.service` with no crash and `Restart=always` correctly
+does nothing — the unit did not fail, the machine under it went away. Chasing Docker here
+is chasing a symptom. Note the messages arrive in bursts, so a raw `grep -c` overcounts
+the number of teardowns; sort by timestamp before drawing conclusions.
+
+**`vmIdleTimeout=-1` is not sufficient on its own.** `%USERPROFILE%\.wslconfig` sets it,
+`wsl --shutdown` has been run, and the teardown still occurs. That setting governs when
+the *VM* shuts down after the last distro stops; it does not keep a distro instance alive
+when nothing is attached to it.
+
+**What the distro's real state is.** `uptime` cannot tell you — it reports the shared VM
+kernel. Ask Windows instead:
+
+```powershell
+wsl --list --running --verbose
+```
+
+If `Ubuntu-24.04` is absent or `Stopped` while you believe containers are running, the
+instance has been torn down. A backgrounded job inside the distro (`nohup`, `setsid`,
+`&`) does **not** hold it open: when the launching `wsl.exe` returns, the instance can go
+away and take the detached job with it. This is the trap for long analyses — the work is
+started successfully, reports progress, and then simply stops existing.
+
+**Mitigation.** Hold one client open for the duration of long work:
+
+```powershell
+Start-Process wsl.exe -ArgumentList "-d","Ubuntu-24.04","-u","root","--","sleep","infinity" -WindowStyle Hidden
+```
+
+This needs no elevation, changes no configuration and disables nothing; ending the process
+releases the distro. Treat it as a mitigation rather than a settled fix: it addresses the
+instance having no attached client, which is the leading explanation for the teardown but
+not something we have proven exhaustively.
+
+Also confirm the resource limits are in force — `nproc` should report the configured
+`processors`, not the host's thread count:
 
 ```bash
 nproc; free -h | head -2
 ```
-
-Then confirm the distro stops cycling: sample `uptime -s` twice with a minute of no WSL
-session in between. The boot time must not change.
 
 `infra/scripts/mp2.sh doctor` checks all of this.
 

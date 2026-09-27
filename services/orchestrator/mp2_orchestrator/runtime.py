@@ -64,6 +64,20 @@ def work_dir(analysis_run_id: str) -> Path:
     return root
 
 
+def asset_cache_path(sha256: str, suffix: str) -> Path:
+    """Content-addressed scratch location for a materialized source asset.
+
+    Keyed by content hash rather than by run, so re-analysing the same asset reuses the
+    local copy instead of pulling it from object storage again. For a feature-length
+    master that is tens of minutes per run. Reuse is safe because `materialize` verifies
+    the hash before returning, so a stale or truncated file is re-fetched rather than
+    trusted.
+    """
+    root = Path(os.getenv("MP2_WORK_ROOT", "/var/lib/mp2/work")) / "assets"
+    root.mkdir(parents=True, exist_ok=True)
+    return root / f"{sha256}{suffix}"
+
+
 def clear_work_dir(analysis_run_id: str) -> None:
     """Disposable intermediates only; never touches object storage or PostgreSQL."""
     shutil.rmtree(work_dir(analysis_run_id), ignore_errors=True)
@@ -71,16 +85,29 @@ def clear_work_dir(analysis_run_id: str) -> None:
 
 def materialize(store: ObjectStore, bucket: str, key: str, target: Path,
                 expected_sha256: str | None = None) -> Path:
-    """Fetch an object to local scratch once. Safe to call on every activity attempt."""
+    """Fetch an object to local scratch once. Safe to call on every activity attempt.
+
+    The scratch file is private to this writer. Two attempts can legitimately materialize
+    the same object at the same time - a retry of one run overlapping the start of
+    another, both keyed on the same content hash - and a shared temporary file lets their
+    writes interleave into a file of exactly the right length and entirely the wrong
+    bytes. Only the final rename is shared, and rename is atomic, so concurrent writers
+    converge instead of corrupting.
+    """
     if target.is_file() and (expected_sha256 is None or sha256_file(target) == expected_sha256):
         return target
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(target.suffix + ".partial")
-    with store.open(bucket, key) as source, tmp.open("wb") as sink:
-        shutil.copyfileobj(source, sink)
-    tmp.replace(target)
-    if expected_sha256 is not None and sha256_file(target) != expected_sha256:
-        raise ValueError(f"hash mismatch materializing {bucket}/{key}")
+    tmp = target.with_suffix(f"{target.suffix}.{os.getpid()}.{uuid.uuid4().hex[:8]}.partial")
+    try:
+        with store.open(bucket, key) as source, tmp.open("wb") as sink:
+            shutil.copyfileobj(source, sink)
+        if expected_sha256 is not None and sha256_file(tmp) != expected_sha256:
+            # Verify before publishing, so a bad transfer never becomes the cached copy
+            # that the next attempt trusts - or pays to re-hash before discarding.
+            raise ValueError(f"hash mismatch materializing {bucket}/{key}")
+        tmp.replace(target)
+    finally:
+        tmp.unlink(missing_ok=True)
     return target
 
 
