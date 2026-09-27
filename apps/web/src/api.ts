@@ -3,7 +3,9 @@
 // The web tier talks only to the API. It never holds object-store credentials and never
 // reads raw media: everything it renders arrives as canonical, lineage-bearing JSON.
 
-const BASE = "/api";
+// Vite supplies /mp2/ in the production build. Keeping the API relative to that base
+// lets the Pi reverse proxy own the /mp2/ prefix without exposing MP2 at the site root.
+const BASE = `${import.meta.env.BASE_URL.replace(/\/$/, "")}/api`;
 
 export type MediaWork = {
   id: string;

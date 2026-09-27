@@ -230,38 +230,37 @@ attribute it separately before declaring the host listener inventory clean.
 
 ## Raspberry Pi reverse proxy coexistence
 
-When a Raspberry Pi already serves web clients on port 80, MP2 must not bind that port or
-become the default site. Use the dedicated virtual host at
-`infra/proxy/nginx/mp2.raspberypi.local.conf`. It forwards only the exact Host header
-`mp2.raspberypi.local` to MP2's loopback-only web container (`127.0.0.1:5173`); existing
-sites and unmatched hosts stay with the Pi's current proxy configuration.
+MP2 is mounted at `http://raspberypi.local/mp2/` without requiring DNS. It must not bind
+port 80, become a default site, or use a separate Nginx `server` block. The UI build uses
+the `/mp2/` base path and sends API requests to `/mp2/api/`; the location snippet strips
+that prefix only after the existing site has routed the request.
 
-On the Pi, first create a local DNS record mapping `mp2.raspberypi.local` to the Pi's LAN
-address. Then copy the site file into the existing Nginx site's include directory, verify
-the combined configuration, and reload only if verification succeeds:
+On the Pi, copy `infra/proxy/nginx/mp2.location.conf` to the existing Nginx snippets
+directory. In the specific existing `server { ... }` block that serves `raspberypi.local`,
+add this single include. Do not add it to a `default_server` or any other web client's
+server block. Verify the combined configuration, then reload only if verification succeeds:
 
 ```bash
-sudo install -m 0644 infra/proxy/nginx/mp2.raspberypi.local.conf \
-  /etc/nginx/sites-available/mp2.raspberypi.local.conf
-sudo ln -s ../sites-available/mp2.raspberypi.local.conf \
-  /etc/nginx/sites-enabled/mp2.raspberypi.local.conf
+sudo install -m 0644 infra/proxy/nginx/mp2.location.conf \
+  /etc/nginx/snippets/mp2.location.conf
+# Add inside the existing raspberypi.local server block:
+# include /etc/nginx/snippets/mp2.location.conf;
 sudo nginx -t && sudo systemctl reload nginx
 ```
 
-Before enabling the virtual host, start MP2's `ui` profile on the Pi. Its Compose mapping
+Before enabling the path mount, start MP2's `ui` profile on the Pi. Its Compose mapping
 is intentionally loopback-only (`127.0.0.1:5173:80`), so it cannot replace another port-80
-client. Test the site with a Host header from the Pi, then from a LAN client:
+client. Test the mounted site from the Pi, then from a LAN client:
 
 ```bash
-curl -I -H 'Host: mp2.raspberypi.local' http://127.0.0.1/
-curl -fsS -H 'Host: mp2.raspberypi.local' http://127.0.0.1/api/health
+curl -I http://127.0.0.1/mp2/
+curl -fsS http://127.0.0.1/mp2/api/health
 ```
 
-Rollback removes only this enabled-site symlink and reloads Nginx; do not edit or restart
-the other virtual hosts:
+Rollback removes only the MP2 include from that one existing server block, then reloads
+Nginx. Do not edit or restart the other virtual hosts:
 
 ```bash
-sudo rm /etc/nginx/sites-enabled/mp2.raspberypi.local.conf
 sudo nginx -t && sudo systemctl reload nginx
 ```
 
