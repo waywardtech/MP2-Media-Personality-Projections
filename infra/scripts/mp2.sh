@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+#!/usr/bin/env bash
 # MP2 DEV-01 operations entrypoint. Run inside the Linux reference environment
 # (WSL2 Ubuntu 24.04). Every service runs in a container; nothing installs into Windows.
 set -euo pipefail
