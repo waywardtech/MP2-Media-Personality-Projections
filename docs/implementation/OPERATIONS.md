@@ -230,22 +230,19 @@ attribute it separately before declaring the host listener inventory clean.
 
 ## Raspberry Pi reverse proxy coexistence
 
-MP2 is mounted at `http://raspberypi.local/mp2/` without requiring DNS. It must not bind
-port 80, become a default site, or use a separate Nginx `server` block. The UI build uses
-the `/mp2/` base path and sends API requests to `/mp2/api/`; the location snippet strips
-that prefix only after the existing site has routed the request.
+MP2 is mounted at `http://raspberrypi.local/mp2/` without requiring DNS. It must not bind
+port 80 or become a default site. The UI build uses the `/mp2/` base path and sends API
+requests to `/mp2/api/`; Apache strips that prefix only after its existing port-80 site has
+routed the request.
 
-On the Pi, copy `infra/proxy/nginx/mp2.location.conf` to the existing Nginx snippets
-directory. In the specific existing `server { ... }` block that serves `raspberypi.local`,
-add this single include. Do not add it to a `default_server` or any other web client's
-server block. Verify the combined configuration, then reload only if verification succeeds:
+On the Pi, install `infra/proxy/apache/mp2.conf` as a standalone Apache configuration and
+enable only that configuration. It declares no `VirtualHost`, so it cannot replace the
+existing clients. The configuration limits MP2 to loopback and private-LAN clients:
 
 ```bash
-sudo install -m 0644 infra/proxy/nginx/mp2.location.conf \
-  /etc/nginx/snippets/mp2.location.conf
-# Add inside the existing raspberypi.local server block:
-# include /etc/nginx/snippets/mp2.location.conf;
-sudo nginx -t && sudo systemctl reload nginx
+sudo install -m 0644 infra/proxy/apache/mp2.conf /etc/apache2/conf-available/mp2.conf
+sudo a2enconf mp2
+sudo apache2ctl configtest && sudo systemctl reload apache2
 ```
 
 Before enabling the path mount, start MP2's `ui` profile on the Pi. Its Compose mapping
@@ -257,11 +254,12 @@ curl -I http://127.0.0.1/mp2/
 curl -fsS http://127.0.0.1/mp2/api/health
 ```
 
-Rollback removes only the MP2 include from that one existing server block, then reloads
-Nginx. Do not edit or restart the other virtual hosts:
+Rollback disables only MP2's Apache configuration, then reloads Apache. Do not edit or
+restart the other virtual hosts:
 
 ```bash
-sudo nginx -t && sudo systemctl reload nginx
+sudo a2disconf mp2
+sudo apache2ctl configtest && sudo systemctl reload apache2
 ```
 
 ## Housekeeping
