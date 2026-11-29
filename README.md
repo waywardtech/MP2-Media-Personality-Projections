@@ -1,7 +1,8 @@
 # MP2 — Media Personality Projection
 
-Private, proprietary media-psychology analysis and recommendation system built on open
-foundations.
+Open-source M0–M4 foundation for a media-psychology analysis and recommendation system
+(licensed under MIT). Downstream domain ontology, calibration data, and recommendation
+logic live separately.
 
 MP2 analyses audiovisual works, records **measured, reproducible evidence** about them with
 full lineage, and — in later milestones — projects that evidence into psychological
