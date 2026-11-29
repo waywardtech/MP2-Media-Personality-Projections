@@ -46,6 +46,11 @@ COPY services /app/services
 COPY packages /app/packages
 COPY migrations /app/migrations
 COPY alembic.ini /app/
+# Source archives can preserve owner-only modes. The unprivileged runtime user must be
+# able to read application code and Alembic's configuration, while no source needs to be
+# writable after build.
+RUN chmod -R a+rX /app/apps /app/services /app/packages /app/migrations \
+    && chmod a+r /app/pyproject.toml /app/alembic.ini
 RUN pip install --no-cache-dir --no-deps .
 
 # librosa's numba kernels JIT-compile on first use and try to cache next to site-packages,

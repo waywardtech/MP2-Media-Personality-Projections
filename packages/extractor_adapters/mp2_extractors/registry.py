@@ -107,6 +107,25 @@ FFMPEG_NORMALIZE_AUDIO = ExtractorSpec(
     hardware_class="cpu",
 )
 
+# Visual analysis reads this, not the master. OpenCV cannot decode every format MP2 is
+# handed - an interlaced NTSC DV master makes it return a constant frame while reporting
+# success - so the pipeline normalizes through ffmpeg, which decodes reliably, first.
+FFMPEG_MEZZANINE = ExtractorSpec(
+    extractor_id="ffmpeg-analysis-mezzanine",
+    version=f"ffmpeg-{_FFMPEG_VERSION}",
+    repeatability_class="D0",
+    input_schema_version="media-file/1",
+    output_schema_version="analysis-mezzanine/1",
+    # Resolution is deliberately preserved: visual measurements must describe the work,
+    # not a downscale of it.
+    parameters={"codec": "libx264", "preset": "veryfast", "crf": 20,
+                "pixel_format": "yuv420p", "deinterlace": "yadif"},
+    license_record="FFmpeg 5.1.9 Debian build: GPL-2.0-or-later per ffmpeg -L; "
+                   "configured with --enable-gpl and --enable-libx264. "
+                   "Artifact access and retention follow source-asset policy.",
+    hardware_class="cpu",
+)
+
 PYSCENEDETECT = ExtractorSpec(
     extractor_id="pyscenedetect-content",
     version=_SCENEDETECT_VERSION,
@@ -193,6 +212,7 @@ TEXT_STATISTICS = ExtractorSpec(
 ALL_EXTRACTORS: tuple[ExtractorSpec, ...] = (
     FFPROBE,
     FFMPEG_NORMALIZE_AUDIO,
+    FFMPEG_MEZZANINE,
     PYSCENEDETECT,
     OPENCV_VISUAL,
     LIBROSA_AUDIO,

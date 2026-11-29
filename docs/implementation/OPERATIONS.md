@@ -14,15 +14,16 @@ the command list. Everything it does can also be done with plain `docker compose
 
 ## Compose profiles
 
-Profiles exist so a constrained machine never has to run everything at once. **No profile
-starts automatically.**
+Profiles exist so a constrained machine never has to run everything at once. Compose does
+not enable optional profiles on its own, but previously created containers with
+`restart: unless-stopped` can restart automatically with Docker.
 
 | Profile | Services | When |
 |---|---|---|
 | `core` | postgres, temporal, seaweedfs, api, worker-cpu, model-gateway | The working stack |
 | `ui` | web | Browsing the console |
 | `admin` | temporal-ui | Inspecting workflows in a browser |
-| `llm` | llama-server | Local generative model (CPU-capable; needs a GGUF at `models/model.gguf`) |
+| `llm` | llama-server | Local generative model; GGUF selected by `MP2_LLAMA_MODEL_FILE` in `models/` |
 | `gpu` | worker-gpu, llama-server | **Not usable on DEV-01** (no NVIDIA GPU) |
 | `ops` | otel-collector, prometheus, grafana | Metrics and dashboards |
 
@@ -41,15 +42,15 @@ Optional profiles:
 infra/scripts/mp2.sh up-ui         # console on http://127.0.0.1:5173
 infra/scripts/mp2.sh up-admin      # Temporal UI on http://127.0.0.1:8233
 infra/scripts/mp2.sh up-ops        # Prometheus 9090, Grafana 3000, OTLP 4317/4318
-infra/scripts/mp2.sh up-llm        # llama.cpp server (CPU); needs models/model.gguf
+infra/scripts/mp2.sh up-llm        # llama.cpp server (CPU); selected GGUF in models/
 ```
 
-> The `ops` profile starts a collector, Prometheus and Grafana, but **no MP2 service emits
-> telemetry yet** — there is no OpenTelemetry SDK in the images. The profile is a
-> placeholder; see IMPLEMENTATION_STATUS.md.
+> API, worker and gateway instrumentation is implemented. It is a no-op unless an
+> `OTEL_EXPORTER_OTLP_ENDPOINT` is configured. Collection through the `ops` profile
+> has not yet been verified end to end; see IMPLEMENTATION_STATUS.md.
 
-> The `llm` profile needs a GGUF model at `models/model.gguf`. **None is installed**, and
-> the generative path has never been exercised on this machine. With no model configured
+> Qwen2.5-1.5B and 7B Q4_K_M weights are installed on DEV-01 and the local generative
+> path was exercised on September 23. With no model configured
 > (`MP2_LLAMA_MODEL_ID` unset), the Model Gateway routes local semantic work to the
 > deterministic baseline adapter instead — see `docs/adr/0002-*`.
 
@@ -59,10 +60,9 @@ Logs:
 infra/scripts/mp2.sh logs worker-cpu 100
 ```
 
-> **After a WSL restart, recreate the core containers.** Containers restarted by Docker can
-> come back holding stale container IPs for services whose network was recreated, which
-> shows up as `connection refused` against an address no service occupies any more. Run
-> `infra/scripts/mp2.sh down && infra/scripts/mp2.sh up`. See TROUBLESHOOTING.md.
+> After a WSL restart, inspect `status` and `doctor` first. Recreate containers only if
+> stale networking is actually diagnosed, and account for active workflows first.
+> A healthy running stack does not need a blanket `down`/`up`.
 
 ## Database
 
@@ -167,12 +167,29 @@ Integration tests need a running stack and skip cleanly without one:
 
 ```bash
 infra/scripts/mp2.sh up && infra/scripts/mp2.sh fixture
-infra/scripts/mp2.sh test tests/integration
+infra/scripts/mp2.sh test-integration
 ```
 
 The suite runs in a `test` image built on the exact runtime layers, so it exercises what
 ships rather than a separate developer environment. Expect roughly three minutes on DEV-01;
 numba JIT warm-up and optical flow dominate.
+
+PostgreSQL migration/publication tests create uniquely named `mp2_test_*` databases and
+drop only those databases afterward. The configured role needs CREATEDB:
+
+```bash
+docker run --rm --network mp2_app --env-file .env -e MP2_RUN_DATABASE_TESTS=1 \
+  -v "$PWD:/repo:ro" -w /repo --entrypoint python mp2-test:latest \
+  -m pytest -q -p no:cacheprovider tests/integration/test_database_publication.py
+```
+
+For read-only replay of a retained workflow history (no activities run):
+
+```bash
+docker run --rm --network mp2_app -e MP2_REPLAY_WORKFLOW_ID=<workflow-id> \
+  -v "$PWD:/repo:ro" -w /repo --entrypoint python mp2-test:latest \
+  -m pytest -q -p no:cacheprovider tests/integration/test_workflow_replay.py
+```
 
 ## Local-only mode
 
@@ -207,8 +224,43 @@ route to the host bridge and publish nothing — this is structural, not a firew
 Use `mp2.sh psql`, `mp2.sh workflows` and `mp2.sh objects`, which go through
 `docker compose exec`.
 
-A pre-existing `*:80` listener on this machine belongs to Docker Desktop
-(`com.docker.backend`), not to MP2.
+An ambient `*:80` listener may appear in WSL's host listener inventory. It is not
+published by any MP2 container; if it appears, treat it as a host-level finding and
+attribute it separately before declaring the host listener inventory clean.
+
+## Raspberry Pi reverse proxy coexistence
+
+MP2 is mounted at `http://raspberrypi.local/mp2/` without requiring DNS. It must not bind
+port 80 or become a default site. The UI build uses the `/mp2/` base path and sends API
+requests to `/mp2/api/`; Apache strips that prefix only after its existing port-80 site has
+routed the request.
+
+On the Pi, install `infra/proxy/apache/mp2.conf` as a standalone Apache configuration and
+enable only that configuration. It declares no `VirtualHost`, so it cannot replace the
+existing clients. The configuration limits MP2 to loopback and private-LAN clients:
+
+```bash
+sudo install -m 0644 infra/proxy/apache/mp2.conf /etc/apache2/conf-available/mp2.conf
+sudo a2enconf mp2
+sudo apache2ctl configtest && sudo systemctl reload apache2
+```
+
+Before enabling the path mount, start MP2's `ui` profile on the Pi. Its Compose mapping
+is intentionally loopback-only (`127.0.0.1:5173:80`), so it cannot replace another port-80
+client. Test the mounted site from the Pi, then from a LAN client:
+
+```bash
+curl -I http://127.0.0.1/mp2/
+curl -fsS http://127.0.0.1/mp2/api/health
+```
+
+Rollback disables only MP2's Apache configuration, then reloads Apache. Do not edit or
+restart the other virtual hosts:
+
+```bash
+sudo a2disconf mp2
+sudo apache2ctl configtest && sudo systemctl reload apache2
+```
 
 ## Housekeeping
 

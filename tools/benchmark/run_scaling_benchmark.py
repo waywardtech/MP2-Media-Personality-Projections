@@ -29,7 +29,7 @@ import httpx
 
 API = os.getenv("MP2_API_URL", "http://api:8000")
 TIMEOUT_S = int(os.getenv("MP2_BENCH_TIMEOUT_S", "3600"))
-TERMINAL = {"evidence_ready", "failed"}
+TERMINAL = {"evidence_ready", "superseded", "failed"}
 
 # (fixture, label) - must already exist in the ingest root (mp2.sh bench-fixtures).
 FIXTURES = [

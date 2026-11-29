@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+#!/usr/bin/env bash
 # MP2 DEV-01 operations entrypoint. Run inside the Linux reference environment
 # (WSL2 Ubuntu 24.04). Every service runs in a container; nothing installs into Windows.
 set -euo pipefail
@@ -8,6 +9,10 @@ COMPOSE_DIR="$REPO_ROOT/infra/compose"
 # Remember where the caller was: this script cd's away, so any relative path an operator
 # passes on the command line must be resolved against their directory, not ours.
 INVOCATION_DIR="$PWD"
+# Repository-mounted commands must use the invoking host user. This preserves the
+# unprivileged MP2 runtime user while allowing a checkout with owner-only modes (for
+# example, an archive deployed to a Raspberry Pi) to be read and updated by test tools.
+REPO_RUN_USER=(--user "$(id -u):$(id -g)")
 cd "$COMPOSE_DIR"
 
 resolve_path() {
@@ -102,16 +107,16 @@ case "$CMD" in
   revision)         dc exec -T api alembic revision --autogenerate -m "${1:?message required}" ;;
   psql)             dc exec -T postgres psql -U mp2 -d mp2 "$@" ;;
 
-  test)  build_test_image; docker run --rm -v "$REPO_ROOT:/repo" -w /repo --entrypoint python mp2-test:latest -m pytest -q "$@" ;;
-  lint)  build_test_image; docker run --rm -v "$REPO_ROOT:/repo" -w /repo --entrypoint ruff mp2-test:latest check . ;;
+  test)  build_test_image; docker run --rm "${REPO_RUN_USER[@]}" -v "$REPO_ROOT:/repo" -w /repo --entrypoint python mp2-test:latest -m pytest -q "$@" ;;
+  lint)  build_test_image; docker run --rm "${REPO_RUN_USER[@]}" -v "$REPO_ROOT:/repo" -w /repo --entrypoint ruff mp2-test:latest check . ;;
 
   test-integration)
     # Integration tests need to reach the live API, so the runner joins the app
     # network and addresses the service by name rather than via a published port.
     build_test_image
-    docker run --rm --network mp2_app -e MP2_API_URL=http://api:8000 -v "$REPO_ROOT:/repo" -w /repo --entrypoint python mp2-test:latest -m pytest tests/integration -q "$@"
+    docker run --rm "${REPO_RUN_USER[@]}" --network mp2_app -e MP2_API_URL=http://api:8000 -v "$REPO_ROOT:/repo" -w /repo --entrypoint python mp2-test:latest -m pytest tests/integration -q "$@"
     ;;
-  typecheck) build_test_image; docker run --rm -v "$REPO_ROOT:/repo" -w /repo --entrypoint mypy mp2-test:latest ;;
+  typecheck) build_test_image; docker run --rm "${REPO_RUN_USER[@]}" -v "$REPO_ROOT:/repo" -w /repo --entrypoint mypy mp2-test:latest ;;
   # $0 is unreliable here: the script cd's to the compose directory on startup, so a
   # relative invocation path no longer resolves. Always re-enter by absolute path.
   check)
@@ -120,14 +125,14 @@ case "$CMD" in
     ;;
 
   fixture)
-    docker run --rm -v "$REPO_ROOT:/repo" -w /repo --entrypoint bash mp2-api:latest tools/corpus/generate_synthetic_fixture.sh tests/gold/synthetic-av.mp4
+    docker run --rm "${REPO_RUN_USER[@]}" -v "$REPO_ROOT:/repo" -w /repo --entrypoint bash mp2-api:latest tools/corpus/generate_synthetic_fixture.sh tests/gold/synthetic-av.mp4
     cp "$REPO_ROOT/tests/gold/synthetic-av.mp4" "$REPO_ROOT/data/ingest/synthetic-av.mp4"
     echo "fixture ready at data/ingest/synthetic-av.mp4"
     ;;
 
   bench-fixtures)
     # Synthetic ladder varying duration, resolution and shot count independently.
-    docker run --rm -v "$REPO_ROOT:/repo" -w /repo --entrypoint python mp2-api:latest tools/benchmark/generate_scaling_fixtures.py data/ingest
+    docker run --rm "${REPO_RUN_USER[@]}" -v "$REPO_ROOT:/repo" -w /repo --entrypoint python mp2-api:latest tools/benchmark/generate_scaling_fixtures.py data/ingest
     ;;
 
   speech-fixture)
@@ -139,7 +144,7 @@ case "$CMD" in
   benchmark)
     # Scaling measurement across the fixture ladder. Needs the core stack up and
     # `mp2.sh bench-fixtures` already run.
-    docker run --rm --network mp2_app -e MP2_API_URL=http://api:8000 -e MP2_S3_ENDPOINT=http://seaweedfs:8333 -e MP2_S3_ACCESS_KEY="${MP2_S3_ACCESS_KEY:-mp2-dev}" -e MP2_S3_SECRET_KEY="${MP2_S3_SECRET_KEY:-change-me}" -e MP2_S3_REGION=us-east-1 -v "$REPO_ROOT:/repo" -w /repo --entrypoint python mp2-api:latest tools/benchmark/run_scaling_benchmark.py "$@"
+    docker run --rm "${REPO_RUN_USER[@]}" --network mp2_app -e MP2_API_URL=http://api:8000 -e MP2_S3_ENDPOINT=http://seaweedfs:8333 -e MP2_S3_ACCESS_KEY="${MP2_S3_ACCESS_KEY:-mp2-dev}" -e MP2_S3_SECRET_KEY="${MP2_S3_SECRET_KEY:-change-me}" -e MP2_S3_REGION=us-east-1 -v "$REPO_ROOT:/repo" -w /repo --entrypoint python mp2-api:latest tools/benchmark/run_scaling_benchmark.py "$@"
     ;;
 
   objects)
@@ -166,7 +171,7 @@ PY
 
   sbom)
     # Works with no external tooling: enumerates what actually shipped in the image.
-    docker run --rm -v "$REPO_ROOT:/repo" -w /repo --entrypoint python mp2-api:latest tools/admin/generate_sbom.py --image mp2-api:latest --out build/sbom/mp2-api.json
+    docker run --rm "${REPO_RUN_USER[@]}" -v "$REPO_ROOT:/repo" -w /repo --entrypoint python mp2-api:latest tools/admin/generate_sbom.py --image mp2-api:latest --out build/sbom/mp2-api.json
     ;;
 
   image-lock)

@@ -1,4 +1,5 @@
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -46,3 +47,5 @@ class AnalysisRunView(BaseModel):
     workflow_id: str | None
     parameters: dict[str, Any]
     error: str | None
+    superseded_by_id: uuid.UUID | None = None
+    superseded_at: datetime | None = None

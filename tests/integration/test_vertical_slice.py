@@ -24,7 +24,7 @@ httpx = pytest.importorskip("httpx")
 
 API = os.getenv("MP2_API_URL", "http://127.0.0.1:8000")
 INGEST_PATH = os.getenv("MP2_TEST_MEDIA", "/media/synthetic-av.mp4")
-TERMINAL = {"evidence_ready", "failed"}
+TERMINAL = {"evidence_ready", "superseded", "failed"}
 
 
 def _stack_available() -> bool:

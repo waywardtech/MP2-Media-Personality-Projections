@@ -22,6 +22,7 @@ import os
 import time
 import uuid
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,7 @@ from mp2_domain.models import (
 )
 from mp2_extractors import (
     FASTER_WHISPER,
+    FFMPEG_MEZZANINE,
     FFMPEG_NORMALIZE_AUDIO,
     FFPROBE,
     LIBROSA_AUDIO,
@@ -49,11 +51,13 @@ from mp2_extractors import (
     TEXT_STATISTICS,
     asr,
     audio_measures,
+    build_mezzanine,
     content_hash,
     detect_shots,
     dialogue_statistics,
     has_audio_stream,
     normalize_audio,
+    probe_decodability,
     probe_media,
     probe_summary,
     subtitles,
@@ -67,10 +71,12 @@ from mp2_schemas.scene_packet import (
     SceneTimeRange,
 )
 
+from .heartbeat import keep_alive
 from .runtime import (
     DERIVED_BUCKET,
     NORMALIZED_BUCKET,
     RAW_BUCKET,
+    asset_cache_path,
     materialize,
     object_store,
     session_scope,
@@ -104,7 +110,8 @@ def instrumented(name: str) -> Callable[[Callable[[State], State]], Callable[[St
                 source_asset_id=state.get("source_asset_id"),
                 segment_count=len(state.get("segment_ids", [])),
             ):
-                result = fn(state)
+                with keep_alive(name):
+                    result = fn(state)
             elapsed_ms = int((time.perf_counter() - started) * 1000)
             timings = dict(result.get("activity_timings_ms", {}))
             # A retried activity reports the attempt that actually completed.
@@ -147,22 +154,88 @@ def _load_asset(session: Any, state: State) -> SourceAsset:
 
 
 def _set_status(session: Any, run_id: uuid.UUID, status: RunStatus,
-                error: str | None = None) -> None:
-    run = session.get(AnalysisRun, run_id)
+                error: str | None = None) -> str:
+    run = session.scalar(select(AnalysisRun).where(AnalysisRun.id == run_id)
+                         .with_for_update().execution_options(populate_existing=True))
     if run is None:
         raise ValueError(f"analysis run {run_id} not found")
+    if run.status in {RunStatus.EVIDENCE_READY.value, RunStatus.SUPERSEDED.value}:
+        return run.status
     run.status = status.value
     if error is not None:
         run.error = error
+    return run.status
+
+
+def _supersede_earlier_runs(session: Any, run: AnalysisRun) -> list[str]:
+    """Keep the newest published run current, regardless of completion order.
+
+    Scoped to the source asset rather than the media work: two assets are two different
+    masters, and a run over one says nothing about the other.
+
+    The caller must hold the source-asset row lock until commit. Only runs that actually
+    reached evidence_ready are touched. A failed run is a record
+    of a failure, not a superseded version, and a run still in flight has not published
+    anything to supersede - clobbering either would destroy history rather than layer on it.
+    """
+    # The caller holds the source-asset row lock through commit. Publication order is
+    # creation time plus UUID (a stable tie-break), never activity completion order.
+    if run.source_asset_id is None or run.status == RunStatus.SUPERSEDED.value:
+        return []
+
+    published = session.scalars(
+        select(AnalysisRun).where(
+            AnalysisRun.source_asset_id == run.source_asset_id,
+            AnalysisRun.status == RunStatus.EVIDENCE_READY.value,
+        ).order_by(AnalysisRun.created_at.desc(), AnalysisRun.id.desc())
+    ).all()
+    if not published:
+        return []
+    winner = published[0]
+
+    now = datetime.now(UTC)
+    superseded = []
+    for previous in published[1:]:
+        previous.status = RunStatus.SUPERSEDED.value
+        previous.superseded_by_id = winner.id
+        previous.superseded_at = now
+        if winner.id == run.id:
+            superseded.append(str(previous.id))
+
+    if superseded:
+        log.info("run %s supersedes %d earlier run(s): %s",
+                 run.id, len(superseded), ", ".join(superseded))
+    return superseded
 
 
 def _source_path(state: State, asset: SourceAsset) -> Path:
+    # Content-addressed, so a re-run of the same asset skips the download entirely.
     suffix = Path(asset.object_key).suffix or ".bin"
-    return work_dir(state["analysis_run_id"]) / f"source{suffix}"
+    return asset_cache_path(asset.sha256, suffix)
 
 
 def _normalized_path(state: State) -> Path:
     return work_dir(state["analysis_run_id"]) / "normalized-audio.wav"
+
+
+def _mezzanine_path(state: State) -> Path:
+    return work_dir(state["analysis_run_id"]) / "analysis-mezzanine.mp4"
+
+
+def _visual_source(state: State, asset: SourceAsset, store: Any) -> tuple[Path, str]:
+    """The file visual extractors should read, and the ref to record against it.
+
+    Prefers the analysis mezzanine. Falling back to the master is only correct when no
+    mezzanine was built (an audio-only work); for anything else the mezzanine exists
+    precisely because the master may not be decodable by OpenCV.
+    """
+    key = state.get("mezzanine_key")
+    if key:
+        return (materialize(store, NORMALIZED_BUCKET, key, _mezzanine_path(state)),
+                f"s3://{NORMALIZED_BUCKET}/{key}")
+    return (materialize(store, RAW_BUCKET, asset.object_key,
+                        _source_path(state, asset), asset.sha256),
+            f"s3://{RAW_BUCKET}/{asset.object_key}")
 
 
 # --- 1. ValidateSource ---------------------------------------------------------------------
@@ -230,8 +303,9 @@ def normalize_asset(state: State) -> State:
         local = materialize(store, RAW_BUCKET, asset.object_key,
                             _source_path(state, asset), asset.sha256)
         target = _normalized_path(state)
-        if not target.is_file():
-            normalize_audio(local, target, FFMPEG_NORMALIZE_AUDIO)
+        # Older workers wrote straight to this path, so existence alone cannot certify
+        # completion. Re-encode from the verified source and publish the WAV atomically.
+        normalize_audio(local, target, FFMPEG_NORMALIZE_AUDIO)
 
         key = f"{state['analysis_run_id']}/normalized-audio.wav"
         info = store.put_file(NORMALIZED_BUCKET, key, target)
@@ -245,6 +319,53 @@ def normalize_asset(state: State) -> State:
         return _done(state, "NormalizeAsset", normalized_key=key)
 
 
+# --- 3b. BuildAnalysisMezzanine --------------------------------------------------------------
+
+@activity.defn(name="BuildAnalysisMezzanine")
+@instrumented("BuildAnalysisMezzanine")
+def build_analysis_mezzanine(state: State) -> State:
+    """Transcode to a progressive copy that OpenCV is guaranteed to decode.
+
+    This exists because a decoder can fail *silently*. An interlaced NTSC DV master made
+    OpenCV return the same constant frame for every read while reporting success, which
+    produced a shot list of two shots for an 85-minute film and identical visual
+    measurements for both - numbers that looked valid and meant nothing.
+
+    The activity fails loudly if the mezzanine still does not decode, because recording
+    untrustworthy measurements is worse than recording none.
+    """
+    if not state.get("has_video"):
+        return _done(state, "BuildAnalysisMezzanine", mezzanine_key=None)
+
+    with session_scope() as session:
+        asset = _load_asset(session, state)
+        store = object_store()
+        source = materialize(store, RAW_BUCKET, asset.object_key,
+                             _source_path(state, asset), asset.sha256)
+        target = _mezzanine_path(state)
+        if not target.is_file() or not probe_decodability(target).get("decodable"):
+            build_mezzanine(source, target, FFMPEG_MEZZANINE)
+
+        decode = probe_decodability(target)
+        if not decode.get("decodable"):
+            raise RuntimeError(
+                f"analysis mezzanine is not decodable: {decode.get('reason')}. "
+                "Refusing to record visual measurements that cannot be trusted.")
+
+        key = f"{state['analysis_run_id']}/analysis-mezzanine.mp4"
+        info = store.put_file(NORMALIZED_BUCKET, key, target)
+        upsert_measurement(
+            session, _run_id(state), FFMPEG_MEZZANINE, "video.analysis_mezzanine",
+            {"size_bytes": info.size_bytes, "sha256": info.sha256,
+             "source_size_bytes": asset.size_bytes,
+             "compression_ratio": round(asset.size_bytes / max(info.size_bytes, 1), 2),
+             "decode_check": decode},
+            source_ref=f"s3://{NORMALIZED_BUCKET}/{key}",
+        )
+        return _done(state, "BuildAnalysisMezzanine", mezzanine_key=key,
+                     mezzanine_decode=decode)
+
+
 # --- 4. SegmentShots -----------------------------------------------------------------------
 
 @activity.defn(name="SegmentShots")
@@ -253,8 +374,7 @@ def segment_shots(state: State) -> State:
     with session_scope() as session:
         asset = _load_asset(session, state)
         store = object_store()
-        local = materialize(store, RAW_BUCKET, asset.object_key,
-                            _source_path(state, asset), asset.sha256)
+        local, source_ref = _visual_source(state, asset, store)
 
         if not state.get("has_video"):
             duration_ms = int(round(float(state.get("duration_s") or 0) * 1000))
@@ -275,7 +395,7 @@ def segment_shots(state: State) -> State:
                  "end_ms": shot["end_ms"],
                  "duration_ms": int(shot["end_ms"]) - int(shot["start_ms"]),
                  "transition_candidate": shot["transition_candidate"]},
-                source_ref=f"s3://{RAW_BUCKET}/{asset.object_key}",
+                source_ref=source_ref,
                 segment_id=segment.id,
             )
         upsert_measurement(
@@ -284,7 +404,7 @@ def segment_shots(state: State) -> State:
              "mean_shot_duration_ms": (
                  sum(int(s["end_ms"]) - int(s["start_ms"]) for s in shots) / len(shots))
              if shots else 0},
-            source_ref=f"s3://{RAW_BUCKET}/{asset.object_key}",
+            source_ref=source_ref,
         )
         return _done(state, "SegmentShots", segment_ids=segment_ids, shot_count=len(shots))
 
@@ -301,8 +421,7 @@ def extract_visual(state: State) -> State:
     with session_scope() as session:
         asset = _load_asset(session, state)
         store = object_store()
-        local = materialize(store, RAW_BUCKET, asset.object_key,
-                            _source_path(state, asset), asset.sha256)
+        local, source_ref = _visual_source(state, asset, store)
         run_id = _run_id(state)
         count = 0
         for segment_id in state.get("segment_ids", []):
@@ -311,8 +430,7 @@ def extract_visual(state: State) -> State:
                 continue
             values = visual_measures(local, segment.start_ms, segment.end_ms, OPENCV_VISUAL)
             upsert_measurement(session, run_id, OPENCV_VISUAL, "visual.segment_measures",
-                               values, source_ref=f"s3://{RAW_BUCKET}/{asset.object_key}",
-                               segment_id=segment.id)
+                               values, source_ref=source_ref, segment_id=segment.id)
             count += 1
         return _done(state, "ExtractVisual", visual_segments=count)
 
@@ -669,8 +787,29 @@ def interpret_semantics(state: State) -> State:
 def assemble_evidence(state: State) -> State:
     with session_scope() as session:
         run_id = _run_id(state)
+        # Lock the shared asset BEFORE updating either run. Separate publications and
+        # overlapping retries serialize here; the lock lasts until the transaction commits.
+        asset_id = session.scalar(
+            select(AnalysisRun.source_asset_id).where(AnalysisRun.id == run_id))
+        if asset_id is not None:
+            session.execute(select(SourceAsset.id).where(SourceAsset.id == asset_id)
+                            .with_for_update()).one()
+        run = session.scalar(select(AnalysisRun).where(AnalysisRun.id == run_id)
+                             .with_for_update().execution_options(populate_existing=True))
+        if run is None:
+            raise ValueError(f"analysis run {run_id} not found")
+        existing = session.scalar(select(Measurement).where(
+            Measurement.analysis_run_id == run_id,
+            Measurement.metric == "run.evidence_summary"))
+        if existing is not None:
+            # A completed activity can be retried after its result acknowledgement is
+            # lost. Return the original evidence, even if a later run superseded it.
+            return _done(state, "AssembleEvidence", evidence_summary=existing.value,
+                         publication_status=run.status)
         measurements = session.scalars(
-            select(Measurement).where(Measurement.analysis_run_id == run_id)).all()
+            select(Measurement).where(
+                Measurement.analysis_run_id == run_id,
+                Measurement.metric != "run.evidence_summary")).all()
         claims = session.scalars(
             select(EvidenceClaim).where(EvidenceClaim.analysis_run_id == run_id)).all()
 
@@ -690,11 +829,19 @@ def assemble_evidence(state: State) -> State:
             "activity_timings_ms": state.get("activity_timings_ms", {}),
             "activity_total_ms": sum(state.get("activity_timings_ms", {}).values()),
         }
-        upsert_measurement(session, run_id, TEXT_STATISTICS, "run.evidence_summary", summary,
-                           source_ref=f"mp2:analysis-run/{run_id}")
         _set_status(session, run_id, RunStatus.EVIDENCE_READY)
 
-    return _done(state, "AssembleEvidence", evidence_summary=summary)
+        # Supersession shares this transaction, so an older run can only be retired
+        # together with the successor that replaces it: if assembly rolls back, so does
+        # the supersession, and the previous run stays current.
+        summary["supersedes"] = _supersede_earlier_runs(session, run)
+        publication_status = run.status
+
+        upsert_measurement(session, run_id, TEXT_STATISTICS, "run.evidence_summary", summary,
+                           source_ref=f"mp2:analysis-run/{run_id}")
+
+    return _done(state, "AssembleEvidence", evidence_summary=summary,
+                 publication_status=publication_status)
 
 
 # --- Deferred boundaries (M5+) --------------------------------------------------------------
@@ -732,13 +879,20 @@ def mark_run_failed(payload: dict[str, Any]) -> dict[str, Any]:
     """Terminal failure marker. Idempotent: re-marking a failed run is a no-op."""
     with session_scope() as session:
         run_id = uuid.UUID(payload["analysis_run_id"])
-        _set_status(session, run_id, RunStatus.FAILED, error=payload.get("error"))
-    log.error("analysis run %s marked failed: %s",
-              payload["analysis_run_id"], payload.get("error"))
-    return {"analysis_run_id": payload["analysis_run_id"], "status": RunStatus.FAILED.value}
+        # Serialize with publication so a delayed failure marker cannot clobber success.
+        session.execute(select(AnalysisRun.id).where(AnalysisRun.id == run_id)
+                        .with_for_update()).one()
+        status = _set_status(session, run_id, RunStatus.FAILED, error=payload.get("error"))
+    if status == RunStatus.FAILED.value:
+        log.error("analysis run %s marked failed: %s",
+                  payload["analysis_run_id"], payload.get("error"))
+    else:
+        log.info("ignored delayed failure for published run %s", payload["analysis_run_id"])
+    return {"analysis_run_id": payload["analysis_run_id"], "status": status}
 
 
-ALL_ACTIVITIES = [validate_source, probe_and_hash, normalize_asset, segment_shots,
+ALL_ACTIVITIES = [validate_source, probe_and_hash, normalize_asset,
+                  build_analysis_mezzanine, segment_shots,
                   extract_visual, extract_audio, transcribe, build_scene_packets,
                   interpret_semantics, assemble_evidence, calculate_genome,
                   build_projections, validate_analysis, publish_version, mark_run_failed]

@@ -73,6 +73,12 @@ class AnalysisRun(EntityMixin, Base):
     workflow_id: Mapped[str | None] = mapped_column(String(255), unique=True)
     parameters: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     error: Mapped[str | None] = mapped_column(Text)
+    # Published analysis history is immutable: a newer run supersedes an older one rather
+    # than overwriting it. The pointer is what makes the supersession auditable - a bare
+    # status flip would say a run was replaced without saying by what.
+    superseded_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("analysis_run.id"), index=True)
+    superseded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class ExtractorDefinition(EntityMixin, Base):

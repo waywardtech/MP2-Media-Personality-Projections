@@ -1,6 +1,105 @@
 # Implementation status
 
-Updated 2026-09-23.
+Updated 2026-09-27.
+
+## Current checkpoint
+
+M0-M4 has a working, previously exercised vertical slice. The current task is reliability
+hardening, not starting M5. Branch `feat/m0-m4-vertical-slice` is based on pushed commit
+`7454bb7`; this checkpoint's source edits remain uncommitted.
+
+### September 27 deployed recovery gate
+
+The reliability batch is deployed to the API, Model Gateway and CPU worker. The active
+feature-length workflow completed before worker rollout; no active workflow was interrupted
+for deployment. A PostgreSQL custom-format backup was created before rollout:
+
+- `data/backup/mp2-20260927T042613Z.dump` (957,329 bytes), SHA-256
+  `13dfb9b38bfb3672d658ccb91ae719fae33fcb45b82b3f6e3e1b752f1e36dd49`.
+- The deployed worker image is
+  `sha256:dfcb2d757952a36c819ff7fe84b19ed41c8e0170095a349aed95fd5333fbefa9`.
+  The preceding image remains locally tagged as `mp2-worker-cpu:pre-heartbeat-20260926`
+  for rollback.
+- The guarded synthetic recovery verifier observed a heartbeat during `ExtractVisual`,
+  killed only the validated `mp2-worker-cpu-1` container, restarted it immediately, and
+  verified Temporal's heartbeat-timeout retry. Run
+  `06dda90e-b9e7-43d2-ac7b-33aef86357de` reached `evidence_ready` in 84.8 seconds with
+  68 measurements, 12 segments, 48 claims and 12 local model executions. Natural-key
+  checks found zero duplicates. No private fixture or data service was touched.
+
+Long activities now heartbeat every 10 seconds with a 60-second Temporal timeout; existing
+start-to-close limits continue to bound hung native tools. The verifier at
+`tools/admin/verify_worker_recovery.py` refuses to run if another workflow is active or
+the target is not the running MP2 CPU worker.
+
+Reconciled against the running system on September 27:
+
+- Ubuntu 24.04 / WSL2 and Docker are operational. A hidden `wsl ... sleep infinity`
+  client is keeping the distro attached; no WSL shutdown was performed.
+- Six core services plus llama-server are running. All six services with health checks
+  are healthy; worker-cpu is running. MP2's only published port is
+  `127.0.0.1:8000`.
+- The live database is already at `0003_supersession`, with 14 evidence-ready, one
+  failed, one running and one created analysis at inspection time.
+- The pre-existing feature-length workflow completed before the worker rollout. This
+  session did not ingest another film, cancel/reset that run, or use a private film as
+  a fault-injection target.
+- WSL filesystem: 166 GiB used / 790 GiB available; D: approximately 1.7 TiB used /
+  2.9 TiB available. No new model weights or dependencies were installed.
+
+### Reliability changes in the working tree
+
+- Frozen revision 0001 as explicit historical PostgreSQL DDL. Importing today's ORM
+  had made clean installs create 0003's columns prematurely. Existing schemas are not
+  rewritten. Fresh upgrade, downgrade and 0002-to-head preservation are tested in
+  disposable databases.
+- Publication is serialized per source asset. Creation time plus UUID determines the
+  current run, including out-of-order completion. Existing supersession chains remain
+  intact. A retried assembly returns the stored summary without changing its counts,
+  content hash or evidence, and delayed failure markers cannot demote published runs.
+- Encoder output is atomically renamed only after successful completion. Audio
+  normalization rebuilds legacy local outputs rather than trusting potentially partial
+  WAVs. Suspicious constant OpenCV samples are checked against FFmpeg; genuinely static
+  footage is accepted. Failed visual reads now fail explicitly.
+- Source materialization uses per-writer temporary files and hash verification. The
+  pre-existing content-addressed cache/concurrency changes are retained.
+- API run responses expose `superseded_by_id` and `superseded_at`.
+- The mezzanine activity was already deployed **without** a Temporal patch marker.
+  Its activity order is therefore preserved, not retroactively patched. A contract test
+  pins that order and a read-only replay test checks the retained active history.
+  Future sequence changes must be versioned before deployment.
+
+Validation commands and final counts for this checkpoint are recorded below. Source
+tests use the existing Python 3.12 test image with this working tree mounted read-only.
+The deployment state is recorded above; no result based on a private feature film is used
+as reliability evidence.
+
+### September 25 validation
+
+| Check | Result |
+|---|---|
+| Unit + reproducibility, network disabled | **99 passed**, 70.25 s |
+| Disposable PostgreSQL migrations/publication + read-only Temporal replay | **5 passed**, 14.84 s |
+| Ruff | Clean |
+| Strict mypy | Clean, 21 source files |
+| Git whitespace check | Clean |
+| Disposable test database cleanup | Verified: zero `mp2_test_*` databases remain |
+
+The only warnings were dependency deprecations (Alembic path splitting and Python 3.12's
+legacy audio modules). The deployed integration suite passed **10 passed, 5 skipped**;
+the guarded synthetic worker-kill recovery gate is recorded above.
+
+The core offline command, run from the Linux repository directory, was:
+
+```bash
+docker run --rm --network none -v "$PWD:/repo:ro" -w /repo \
+  --entrypoint python mp2-test:latest \
+  -m pytest -q -p no:cacheprovider tests/unit tests/reproducibility
+```
+
+The opt-in database and replay commands are in [OPERATIONS.md](OPERATIONS.md#tests-and-linting).
+No application database rows were migrated or repaired by these tests. The WSL client
+keep-alive is still running; ending it releases that client, not an MP2 data volume.
 
 This file distinguishes three things deliberately, because conflating them is how a project
 starts believing its own scaffolding:
@@ -11,8 +110,8 @@ starts believing its own scaffolding:
 
 ## Acceptance gates
 
-All results below were produced on DEV-01 on 2026-09-21 against the built images and a
-running stack. Nothing is marked verified on the strength of the code alone.
+The gate table is historical evidence from September 21, with the generative-path
+extension on September 23. It is not a fresh certification of the September 25 edits.
 
 | Gate | State | Evidence actually observed |
 |---|---|---|
@@ -23,7 +122,7 @@ running stack. Nothing is marked verified on the strength of the code alone.
 | **G4** Evidence | **Verified, including the generative path** | Scene packets written to `mp2-derived`; every claim linked to a segment, a `model_execution` and non-empty evidence refs; `execution_location=local`, `estimated_cost=0`. External routing disabled. **llama.cpp now exercised end to end** with Qwen2.5-1.5B and 7B under grammar-constrained decoding. |
 | **G5** Resilience | **Verified** | Worker SIGKILLed while the run was in progress; a new worker resumed and the run reached `evidence_ready`. Totals equalled distinct natural keys exactly: measurements 17/17, segments 2/2, claims 8/8, executions 2/2. **Zero duplicate canonical rows.** |
 | **G6** Portability | **Verified** | AST test rejects provider SDK imports in `packages/domain` and `packages/schemas`. Scene packet asserted to contain no genome, projection or provider fields, no media bytes, and to reject unknown fields. No vendor-specific field is needed to read stored evidence. |
-| **G7** Security | **Verified for this stage** | `.env` gitignored and untracked; no credentials in the tree. Worker egress to a public model provider **blocked** (`URLError`) by internal networks. Gateway reports `external_models_enabled=false`, routing to `mp2-deterministic-baseline`. Only `127.0.0.1` publishing. Significant gaps remain — see SECURITY.md. |
+| **G7** Security | **Verified for MP2 publishing** | `.env` gitignored and untracked; no credentials in the tree. Worker egress to a public model provider **blocked** (`URLError`) by internal networks. Gateway reports `external_models_enabled=false`, routing to `mp2-deterministic-baseline`. MP2 publishes only `127.0.0.1:8000`. An unrelated, unattributed WSL `*:80` listener remains a host-level finding; it is absent from all MP2 containers. Significant gaps remain — see SECURITY.md. |
 
 ### Test results
 
@@ -40,8 +139,8 @@ The 10 skips are the integration tests skipping when no stack is reachable; they
 ### Generative path proven (2026-09-23)
 
 - **Models installed**: Qwen2.5-1.5B-Instruct and Qwen2.5-7B-Instruct, Q4_K_M GGUF, both
-  **Apache-2.0**. Licence was the binding constraint: Qwen2.5-3B, Gemma and Llama are all
-  ruled out for a proprietary product.
+  **Apache-2.0**. These met the project's selected model-license requirements; other
+  candidates were not selected. This is not a blanket legal conclusion about proprietary use.
 - **Schema validity is guaranteed by the grammar**, not by the model. llama.cpp decodes
   against a JSON Schema derived from MP2's own contract, so a small model is a legitimate
   choice rather than a data-integrity compromise.
@@ -87,10 +186,10 @@ analysed end to end. Full results and corpus projections: BENCHMARKS.md.
 | M1/M2 data foundation | Complete | 20 canonical tables, UUID + version lineage, pgvector 0.8.6, `ObjectStore` protocol with S3 and local adapters, six buckets. |
 | M2 ingest | Complete | Rights-gated, hash-verified, ffprobe-probed, object-stored, workflow-dispatched. |
 | M3 deterministic extraction | Complete | ffprobe, ffmpeg normalization, PySceneDetect, OpenCV, librosa, faster-whisper, dialogue statistics — all versioned, licensed and lineage-bearing. |
-| M4 gateway + evidence | Complete for the local path | Provider-neutral contracts, scene packets, evidence claims, model executions, deterministic local adapter. Generative adapter untested. |
+| M4 gateway + evidence | Complete for the local path | Provider-neutral contracts, scene packets, evidence claims, model executions, deterministic baseline and locally exercised Qwen2.5 adapters. |
 | M5+ genome / projections | **Not started, by design** | Declared as workflow boundaries and implemented as explicit deferrals. |
 
-## What changed in this session
+## Earlier implementation work (September 21-23)
 
 The repository previously contained a scaffold whose status file described M3/M4 as
 "Partial". In fact **all fourteen Temporal activities were no-op stubs** that performed no
@@ -160,9 +259,10 @@ None of these were visible without actually running the stack:
    (be selective, change granularity, or move the work).
 3. **sentence-transformers is not installed.** It pulls PyTorch (~2.5 GB). The embedding
    adapter is declared in the registry as unavailable, and no embeddings are produced.
-4. **Migration `0001` uses `Base.metadata.create_all`** rather than explicit DDL. It
-   produces a correct schema, but `--autogenerate` against later model changes can be
-   noisy. Worth replacing with explicit DDL before the schema stabilises.
+4. **Historical migrations have redundant natural-key constraints.** Revision 0001
+   retains the original unnamed constraints and 0002 adds named counterparts. This is
+   preserved for parity with installed databases; deduplicating them is a separate
+   migration, not an unrecorded change to live data.
 5. **OpenTelemetry is implemented but the `ops` backend is still unexercised.** The API,
    worker and gateway are instrumented (FastAPI, SQLAlchemy, httpx, plus a span per
    activity) and emit OTLP over HTTP. It is **off by default**: with no
@@ -179,16 +279,13 @@ None of these were visible without actually running the stack:
 - The 50-work gold corpus. **No corpus ingestion has been performed or automated.**
 - Any paid or external model processing.
 - Authentication, authorization, TLS, audit logging, secret management (SECURITY.md).
-- `ops`, `gpu` and `llm` Compose profiles have not been started on this machine.
-  (`ui` and `admin` have been started and verified.)
+- `ops` remains unverified and `gpu` is not usable on this host. `llm`, `ui` and
+  `admin` have been exercised; only `core` and `llm` were running at this checkpoint.
 
 ## Immediate next steps
 
-1. `wsl --shutdown` to apply `.wslconfig` (12 GB / 6 threads / swap on D:).
-2. Commit and push — the working tree is still entirely untracked against
-   `waywardtech/MP2-Media-Personality-Projections`. Set a Git identity in WSL first.
-3. Analyse one user-supplied, legally appropriate short work end to end to get realistic
-   throughput and storage numbers. **Nothing is ingested automatically.**
-4. Decide whether to approve a small quantized GGUF so the generative path can be tested
-   against the deterministic baseline.
-5. Replace migration `0001` with explicit DDL before the schema stabilises.
+1. Commit the reviewed, deployed reliability batch after final source hygiene checks.
+2. Investigate the unattributed WSL `*:80` listener as a host concern; it is not an MP2
+   listener and must not be treated as part of this stack's exposure.
+3. Keep fault injection synthetic. Do not start M5, ingest a corpus, or enable external
+   model processing.
