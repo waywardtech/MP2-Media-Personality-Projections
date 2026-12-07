@@ -1,5 +1,7 @@
 # MP2 — Media Personality Projection
 
+[![CI](https://github.com/waywardtech/MP2-Media-Personality-Projections/actions/workflows/ci.yml/badge.svg)](https://github.com/waywardtech/MP2-Media-Personality-Projections/actions/workflows/ci.yml)
+
 Open-source M0–M4 foundation for a media-psychology analysis and recommendation system
 (licensed under MIT). Downstream domain ontology, calibration data, and recommendation
 logic live separately.
@@ -147,9 +149,6 @@ infra/scripts/mp2.sh local-only
 
 ## Licensing
 
-Proprietary. All rights reserved. Third-party dependencies, their licenses and all model
-weights are recorded in
-[LICENSES_AND_MODELS.md](docs/implementation/LICENSES_AND_MODELS.md).
+The M0–M4 foundation in this repository is released under the [MIT License](LICENSE). Downstream domain ontology, calibration data, and recommendation logic are maintained separately. Third-party dependencies, their licenses, and model provenance are recorded in [LICENSES_AND_MODELS.md](docs/implementation/LICENSES_AND_MODELS.md) and [LICENSES/THIRD_PARTY/README.md](LICENSES/THIRD_PARTY/README.md).
 
-No third-party copyrighted media is stored in this repository. Test fixtures are fully
-synthetic and generated locally.
+No third-party copyrighted media is stored in this repository. Test fixtures are fully synthetic and generated locally.
