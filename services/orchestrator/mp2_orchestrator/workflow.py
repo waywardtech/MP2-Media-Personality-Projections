@@ -7,6 +7,7 @@ version references only; media bytes never enter Temporal.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
@@ -80,18 +81,45 @@ class AnalyzeMediaWorkflow:
             "contract_version": value.contract_version,
         }
 
+        async def execute(step: tuple[str, str, int]) -> dict[str, Any]:
+            name, queue, timeout_minutes = step
+            return await workflow.execute_activity(
+                name, self._state, task_queue=queue,
+                start_to_close_timeout=timedelta(minutes=timeout_minutes),
+                heartbeat_timeout=timedelta(seconds=60),
+                retry_policy=RETRY,
+            )
+
         try:
-            for name, queue, timeout_minutes in ACTIVITIES[:EVIDENCE_READY_BOUNDARY]:
-                # This sequence (including the mezzanine) was already deployed without a
-                # patch marker. Preserve it for existing runs; introducing a marker now
-                # would skip the step when replaying those histories. Future sequence
-                # changes need patching BEFORE deployment or a new Workflow type.
-                self._state = await workflow.execute_activity(
-                    name, self._state, task_queue=queue,
-                    start_to_close_timeout=timedelta(minutes=timeout_minutes),
-                    heartbeat_timeout=timedelta(seconds=60),
-                    retry_policy=RETRY,
+            steps = iter(ACTIVITIES[:EVIDENCE_READY_BOUNDARY])
+            for step in steps:
+                # Histories recorded before this patch must retain their sequential commands.
+                if step[0] != "ExtractVisual" or not workflow.patched("parallel-av-v1"):
+                    self._state = await execute(step)
+                    continue
+
+                audio = next(steps, ("", "", 0))
+                if audio[0] != "ExtractAudio":
+                    raise RuntimeError("Expected paired audio extraction")
+                # Both readers depend on completed shot boundaries. Neither modifies
+                # the other's inputs. Drain both before recording any terminal failure.
+                results = await asyncio.gather(
+                    execute(step), execute(audio), return_exceptions=True
                 )
+                for index, result in enumerate(results):
+                    if isinstance(result, BaseException):
+                        raise result
+                    field = ("visual_segments", "audio_segments")[index]
+                    if field in result:
+                        self._state[field] = result[field]
+                    for field in ("completed", "warnings"):
+                        if field in result:
+                            self._state[field] = list(dict.fromkeys(
+                                [*self._state.get(field, []), *result[field]]
+                            ))
+                    self._state.setdefault("activity_timings_ms", {}).update(
+                        result.get("activity_timings_ms", {})
+                    )
         except Exception as exc:
             # Record terminal failure against the run so the API reflects reality.
             await workflow.execute_activity(
