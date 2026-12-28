@@ -5,6 +5,7 @@ import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import BinaryIO, Protocol
 
 
@@ -47,9 +48,22 @@ class LocalObjectStore:
         target = self._path(bucket, key)
         target.parent.mkdir(parents=True, exist_ok=True)
         digest = sha256_file(source)
-        if not target.exists() or sha256_file(target) != digest:
-            shutil.copyfile(source, target)
-        return ObjectInfo(bucket, key, source.stat().st_size, digest)
+        if target.is_file() and sha256_file(target) == digest:
+            return ObjectInfo(bucket, key, target.stat().st_size, digest)
+
+        # Keep the previous object readable until this writer has a complete,
+        # verified sibling. Close the temporary handle before copying on Windows.
+        with NamedTemporaryFile(dir=target.parent, suffix=".partial", delete=False) as temp:
+            staged = Path(temp.name)
+        try:
+            shutil.copyfile(source, staged)
+            if sha256_file(staged) != digest:
+                raise OSError(f"hash mismatch storing {bucket}/{key}")
+            size = staged.stat().st_size
+            staged.replace(target)
+            return ObjectInfo(bucket, key, size, digest)
+        finally:
+            staged.unlink(missing_ok=True)
 
     def open(self, bucket: str, key: str) -> BinaryIO:
         return self._path(bucket, key).open("rb")
