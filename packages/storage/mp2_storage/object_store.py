@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -29,6 +30,23 @@ def sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
         while chunk := stream.read(chunk_size):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def publish_staged(staged: Path, target: Path, digest: str | None) -> None:
+    """Publish verified bytes, allowing a short Windows sharing violation."""
+    for delay in (0.01, 0.03, 0.09, 0.27, 0):
+        try:
+            staged.replace(target)
+            return
+        except PermissionError as exc:
+            # A simultaneous Windows rename can briefly deny replacement.
+            if delay and getattr(exc, "winerror", None) in (5, 32, 33):
+                time.sleep(delay)
+                continue
+            # Accept another writer only if its complete content is proven.
+            if digest is None or not target.is_file() or sha256_file(target) != digest:
+                raise
+            return
 
 
 class LocalObjectStore:
@@ -60,7 +78,7 @@ class LocalObjectStore:
             if sha256_file(staged) != digest:
                 raise OSError(f"hash mismatch storing {bucket}/{key}")
             size = staged.stat().st_size
-            staged.replace(target)
+            publish_staged(staged, target, digest)
             return ObjectInfo(bucket, key, size, digest)
         finally:
             staged.unlink(missing_ok=True)
