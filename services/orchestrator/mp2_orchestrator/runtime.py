@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from mp2_domain.models import ExtractorDefinition, Measurement, Segment
 from mp2_extractors import ExtractorSpec, content_hash
-from mp2_storage import LocalObjectStore, ObjectStore, S3ObjectStore, sha256_file
+from mp2_storage import LocalObjectStore, ObjectStore, S3ObjectStore, publish_staged, sha256_file
 
 RAW_BUCKET = "mp2-raw"
 NORMALIZED_BUCKET = "mp2-normalized"
@@ -105,7 +105,7 @@ def materialize(store: ObjectStore, bucket: str, key: str, target: Path,
             # Verify before publishing, so a bad transfer never becomes the cached copy
             # that the next attempt trusts - or pays to re-hash before discarding.
             raise ValueError(f"hash mismatch materializing {bucket}/{key}")
-        tmp.replace(target)
+        publish_staged(tmp, target, expected_sha256)
     finally:
         tmp.unlink(missing_ok=True)
     return target

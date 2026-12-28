@@ -3,6 +3,7 @@ from .object_store import (
     ObjectInfo,
     ObjectStore,
     S3ObjectStore,
+    publish_staged,
     sha256_file,
 )
 
@@ -11,5 +12,6 @@ __all__ = [
     "ObjectInfo",
     "ObjectStore",
     "S3ObjectStore",
+    "publish_staged",
     "sha256_file",
 ]

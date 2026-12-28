@@ -66,3 +66,26 @@ def test_identical_media_does_not_need_a_second_copy(
     first = store.put_file("raw", "take", source)
     monkeypatch.setattr("mp2_storage.object_store.shutil.copyfile", pytest.fail)
     assert store.put_file("raw", "take", source) == first
+
+
+def test_transient_lock_retries_the_same_staged_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = LocalObjectStore(tmp_path / "store")
+    source = tmp_path / "input"
+    source.write_bytes(b"new")
+    replace = Path.replace
+    attempts = []
+
+    def busy_once(src: Path, dest: Path) -> Path:
+        attempts.append(src)
+        if len(attempts) == 1:
+            error = PermissionError("busy")
+            error.winerror = 32
+            raise error
+        return replace(src, dest)
+
+    monkeypatch.setattr(Path, "replace", busy_once)
+    store.put_file("raw", "key", source)
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert (tmp_path / "store/raw/key").read_bytes() == b"new"

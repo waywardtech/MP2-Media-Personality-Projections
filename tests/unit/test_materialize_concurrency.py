@@ -146,3 +146,25 @@ def test_a_cached_file_with_the_wrong_contents_is_refetched(tmp_path: Path) -> N
 
     assert store.opens == 1
     assert target.read_bytes() == PAYLOAD
+
+@pytest.mark.parametrize(
+    ("matches", "expected"), [(True, DIGEST), (False, DIGEST), (True, None)]
+)
+def test_locked_destination_requires_verified_winner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, matches: bool, expected: str | None
+) -> None:
+    target = tmp_path / "cache" / "take.bin"
+    store = SlowStore(chunk=len(PAYLOAD))
+
+    def competing_writer(src: Path, dest: Path) -> None:
+        # Another Windows reader can hold the winner open without delete sharing.
+        dest.write_bytes(PAYLOAD if matches else bytes(len(PAYLOAD)))
+        raise PermissionError("destination in use")
+
+    monkeypatch.setattr(Path, "replace", competing_writer)
+    if matches and expected is not None:
+        assert materialize(store, "bucket", "key", target, expected) == target
+    else:
+        with pytest.raises(PermissionError, match="destination in use"):
+            materialize(store, "bucket", "key", target, expected)
+    assert list(target.parent.iterdir()) == [target]
